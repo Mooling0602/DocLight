@@ -20,6 +20,7 @@ doclight.toml
 node_modules/
 dist/
 public/app.js
+public/katex/
 .DS_Store
 
 # ---- Local screenshot verification (headless browser artifacts, includes profile cache) ----

@@ -87,6 +87,45 @@ assert.equal(sanitizeMarkdown('a\r\nb'), 'a\nb');
 assert.equal(sanitizeMarkdown('x'.repeat(600 * 1024)).length, 500 * 1024);
 assert.equal(sanitizeMarkdown(null), '');
 
+/* ---------------------------------------------------- mathematical notation */
+{
+  const dom = new JSDOM('<!doctype html><body></body>');
+  const purify = createDOMPurify(dom.window as unknown as Parameters<typeof createDOMPurify>[0]);
+  const render = (source: string): string => purify.sanitize(markdownToHtml(source), {
+    ADD_ATTR: ['target'],
+    FORBID_TAGS: ['form', 'button', 'select', 'textarea', 'option', 'optgroup', 'fieldset', 'legend'],
+  });
+  const roundTrip = (source: string): string => htmlToMarkdown(render(source));
+  const examples = [
+    '行内 $x^2 + y^2$ 公式。',
+    '$\\frac{a}{b}$ 与 $x_1$',
+    '$$x^2 + y^2$$',
+    '$$\n\\begin{aligned}\na &= b \\\\\n-   c &= d\n\\end{aligned}\n$$',
+    '> [!TIP]\n> 圆周率 $\\pi$。',
+    '- 第一项 $x$\n- 第二项 $y$',
+    '异常 $\\unknowncommand{x}$ 仍保留。',
+    '$\\text{<img src=x onerror="alert(1)">}$',
+  ];
+  for (const source of examples) {
+    const html = render(source);
+    assert.match(html, /class="doclight-math/, `公式应渲染：${source}`);
+    assert.equal(roundTrip(source), source, `公式必须经净化并保留源文：${source}`);
+    assert.equal(roundTrip(roundTrip(source)), source, '重复保存公式应稳定');
+  }
+  const code = render('`$x$`\n\n```tex\n$$\nx\n$$\n```');
+  assert.doesNotMatch(code, /doclight-math/, '代码内的美元符号不应被渲染');
+  assert.doesNotMatch(render('\\$x$ 和 $ 未闭合'), /doclight-math/, '转义或不完整分隔符应保持文本');
+  assert.doesNotMatch(render('价格 $5 和 $10'), /doclight-math/, '货币金额不应被识别为公式');
+  const styled = roundTrip('<span style="color:red">公式 $x^2$</span>');
+  assert.equal(styled, '<span style="color:red">公式 $x^2$</span>', '样式元素内也必须保留公式源文');
+  const tooLong = '$$\n' + 'x'.repeat(16 * 1024 + 1) + '\n$$';
+  assert.equal(roundTrip(tooLong), tooLong, '超长公式不渲染但仍须保留原文');
+  const unsafe = render('$\\htmlClass{bad}{x}$ <img src=x onerror="alert(1)">');
+  const doc = new JSDOM(unsafe).window.document;
+  assert.equal(doc.querySelector('[onerror]'), null, '公式及普通 HTML 都不得保留事件处理器');
+  assert.equal(doc.querySelector('.bad'), null, '不可信的 TeX 命令不得添加 HTML class');
+}
+
 /* ---------------------------------------------------- seed round-trip stability
    Opening a page renders stored Markdown, and saving serialises the editor DOM back. That
    cycle must be idempotent: otherwise every save would rewrite a page to something slightly

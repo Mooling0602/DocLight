@@ -79,6 +79,7 @@ async function run(basePath?: string): Promise<void> {
       const html = await (await request(route)).text();
       assert.ok(html.includes(`<meta name="doclight-base-path" content="${prefix}">`), route);
       assert.ok(html.includes(`href="${prefix}/style.css?`), route);
+      assert.ok(html.includes(`href="${prefix}/katex/katex.min.css"`), route);
       assert.ok(html.includes(`src="${prefix}/app.js"`), route);
       assert.ok(html.includes(`class="brand" href="${prefix}/"`), route);
       assert.ok(html.includes(`href="${prefix}/assets/favicon.svg"`), route);
@@ -95,6 +96,14 @@ async function run(basePath?: string): Promise<void> {
       }
       const css = await (await request(p + '/style.css')).text();
       assert.ok(css.includes('url(assets/favicon.svg)'), 'brand mark must reference the icon relatively');
+      const mathCss = await request(p + '/katex/katex.min.css');
+      assert.match(mathCss.headers.get('content-type') || '', /text\/css/);
+      const fontPath = (await mathCss.text()).match(/fonts\/[\w-]+\.woff2/)?.[0];
+      assert.ok(fontPath, 'KaTeX CSS must reference a local font');
+      const font = await request(p + '/katex/' + fontPath);
+      assert.equal(font.status, 200);
+      assert.match(font.headers.get('content-type') || '', /font\/woff2/);
+      assert.ok((await font.arrayBuffer()).byteLength > 0);
       const icon = await request(p + '/assets/favicon.svg');
       assert.equal(icon.status, 200);
       assert.match(icon.headers.get('content-type') || '', /image\/svg\+xml/);

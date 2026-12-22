@@ -151,6 +151,14 @@ async function main(): Promise<void> {
   assert.equal($('#source-wrap-toggle').getAttribute('aria-pressed'), 'false', '切换模式后应保留换行偏好');
   keptView.contentDOM.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true, cancelable: true }));
   assert.equal(keptView.state.doc.toString(), '# 源码标题\n\n- 甲\n- 乙', '模式切换后撤销仍可恢复最近一次源码编辑');
+  // A real edit to the visual DOM must serialize the original TeX, not KaTeX's output.
+  setSource(document, '公式 $x^2$。\n\n$$\n\\frac{a}{b}\n$$');
+  click('#mode-toggle [data-mode="visual"]');
+  assert.equal($('#editor').querySelectorAll('.doclight-math').length, 2, '两种公式均应在可视化编辑器渲染');
+  $('#editor').insertAdjacentHTML('beforeend', '<p>额外正文</p>');
+  $('#editor').dispatchEvent(new window.Event('input', { bubbles: true }));
+  click('#mode-toggle [data-mode="markdown"]');
+  assert.equal(sourceView(document).state.doc.toString(), '公式 $x^2$。\n\n$$\n\\frac{a}{b}\n$$\n\n额外正文', '可视化编辑正文后必须保留公式源码');
   setSource(document, '');
   click('#mode-toggle [data-mode="visual"]');
   click('#mode-toggle [data-mode="markdown"]');

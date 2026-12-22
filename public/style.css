@@ -404,6 +404,9 @@ p { margin: .85em 0; color: var(--text); }
 .article a, #editor a { color: var(--accent); text-decoration: underline; text-decoration-color: var(--accent-line); text-underline-offset: 3px; text-decoration-thickness: 1.5px; }
 .article a:hover, #editor a:hover { text-decoration-color: var(--accent); }
 
+/* Long display equations remain readable without widening the page on small screens. */
+:is(.article, #editor) .katex-display { overflow-x: auto; overflow-y: hidden; padding: .15em 0; }
+
 ul, ol { padding-left: 1.45em; margin: .8em 0; }
 li { margin: .34em 0; }
 li::marker { color: var(--accent); }

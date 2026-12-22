@@ -13,6 +13,7 @@
 import { Lexer, Marked, Tokenizer, type MarkedExtension, type Token, type Tokens } from 'marked';
 import TurndownService from 'turndown';
 import { gfm } from 'turndown-plugin-gfm';
+import katex from 'katex';
 
 /** Turndown options shared by every conversion site, so migration and editing stay identical. */
 const TURNDOWN_OPTIONS = {
@@ -110,7 +111,79 @@ const callout: MarkedExtension = {
   ],
 };
 
-const markdownParser = new Marked(callout);
+/** Keep the original delimiters and TeX separate from KaTeX's presentational DOM. */
+function escapeHtml(value: string): string {
+  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/\r/g, '&#13;').replace(/\n/g, '&#10;');
+}
+
+interface MathToken extends Tokens.Generic {
+  raw: string;
+  text: string;
+}
+
+function renderMath(token: MathToken, display: boolean): string {
+  const tag = display ? 'div' : 'span';
+  let rendered: string;
+  try {
+    // Bound work even for an untrusted document containing one enormous expression.
+    if (token.text.length > 16 * 1024) throw new Error('math expression too long');
+    rendered = katex.renderToString(token.text, {
+      displayMode: display,
+      throwOnError: false,
+      trust: false,
+      strict: 'ignore',
+      maxExpand: 1000,
+      maxSize: 50,
+    });
+  } catch {
+    // Even a renderer failure must leave the source recoverable and safely displayed.
+    rendered = escapeHtml(token.raw);
+  }
+  return `<${tag} class="doclight-math${display ? ' doclight-math-block' : ''}" data-math-source="${escapeHtml(token.raw)}" contenteditable="false">${rendered}</${tag}>`;
+}
+
+const math: MarkedExtension = {
+  extensions: [
+    {
+      name: 'mathBlock',
+      level: 'block',
+      start(src) {
+        const match = /(?:^|\n) {0,3}\$\$/.exec(src);
+        return match ? match.index + (match[0][0] === '\n' ? 1 : 0) : undefined;
+      },
+      tokenizer(src) {
+        // Delimiters occupy their own lines, or the entire formula is on one line.
+        const match = /^ {0,3}\$\$([^\n]*?)\$\$[ \t]*(?:\n|$)/.exec(src)
+          || /^ {0,3}\$\$[ \t]*\n([\s\S]*?)\n {0,3}\$\$[ \t]*(?:\n|$)/.exec(src);
+        if (!match) return undefined;
+        return { type: 'mathBlock', raw: match[0], text: match[1] };
+      },
+      renderer(token) { return renderMath(token as MathToken, true) + '\n'; },
+    },
+    {
+      name: 'mathInline',
+      level: 'inline',
+      start(src) { const index = src.indexOf('$'); return index < 0 ? undefined : index; },
+      tokenizer(src) {
+        if (src[0] !== '$' || !src[1] || /[\s$]/.test(src[1])) return undefined;
+        for (let i = 1; i < src.length && i <= 16 * 1024 && src[i] !== '\n'; i++) {
+          if (src[i] === '\\') { i++; continue; }
+          if (src[i] === '$') {
+            if (!/\s/.test(src[i - 1]) && !/\d/.test(src[i + 1] || '')) {
+              return { type: 'mathInline', raw: src.slice(0, i + 1), text: src.slice(1, i) };
+            }
+            return undefined;
+          }
+        }
+        return undefined;
+      },
+      renderer(token) { return renderMath(token as MathToken, false); },
+    },
+  ],
+};
+
+const markdownParser = new Marked(callout, math);
 markdownParser.setOptions({ gfm: true });
 
 /**
@@ -219,7 +292,24 @@ function createTurndown(): TurndownService {
     filter: (node) => node.nodeType === 1
       && node.nodeName !== 'CODE'
       && !!(node.getAttribute && node.getAttribute('style')),
-    replacement: (_content, node) => (node as unknown as { outerHTML: string }).outerHTML,
+    replacement: (_content, node) => {
+      // A styled ancestor is kept as HTML rather than recursing through Turndown. Replace
+      // formula descendants with their original text on a clone, not KaTeX's generated DOM.
+      const clone = node.cloneNode(true) as Element;
+      for (const formula of clone.querySelectorAll('.doclight-math[data-math-source]')) {
+        formula.replaceWith(clone.ownerDocument.createTextNode(formula.getAttribute('data-math-source') || ''));
+      }
+      return clone.outerHTML;
+    },
+  });
+  // Register after keep-styled so KaTeX's internal style attributes cannot win over the
+  // outer source-bearing node. Never serialize KaTeX's visual or accessibility markup.
+  td.addRule('math', {
+    filter: (node) => hasClass(node, 'doclight-math') && node.hasAttribute('data-math-source'),
+    replacement: (_content, node) => {
+      const source = node.getAttribute('data-math-source') || '';
+      return hasClass(node, 'doclight-math-block') ? `\n\n${source.trim()}\n\n` : source;
+    },
   });
   return td;
 }
@@ -233,6 +323,7 @@ function createTurndown(): TurndownService {
  */
 function tidyListMarkers(markdown: string): string {
   let fence: { char: string; length: number } | null = null;
+  let mathBlock = false;
   return markdown.split('\n').map((line) => {
     // Turndown indents fences in lists; remove container prefixes only for detection, never
     // from the saved line. A closing fence must match the opening character and length.
@@ -240,6 +331,15 @@ function tidyListMarkers(markdown: string): string {
     if (fence) {
       const close = /^(`+|~+)[ \t]*$/.exec(fenceLine);
       if (close && close[1][0] === fence.char && close[1].length >= fence.length) fence = null;
+      return line;
+    }
+    const mathLine = fenceLine.replace(/^(?:[-*+]|\d+\.)[ \t]+/, '');
+    if (mathBlock) {
+      if (/^\$\$[ \t]*$/.test(mathLine)) mathBlock = false;
+      return line;
+    }
+    if (/^\$\$[ \t]*$/.test(mathLine)) {
+      mathBlock = true;
       return line;
     }
     const open = /^(?:(?:[-*+]|\d+\.)[ \t]+)?(`{3,}|~{3,})(.*)$/.exec(fenceLine);
