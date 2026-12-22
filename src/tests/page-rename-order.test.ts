@@ -230,28 +230,28 @@ async function main(): Promise<void> {
 
     /* ---- built-in space: rename keeps the source order ---------------------- */
     const initial = templateSpace();
-    assert.deepEqual(initial.order, ['welcome', 'guide', 'changelog']);
+    assert.deepEqual(initial.order, ['welcome', 'guide', 'latex', 'changelog']);
     assert.equal(initial.home, 'welcome');
     assert.equal(rawIndex(templateIndexFile), JSON.stringify(readJson(templateIndexFile), null, 2) + '\n', '索引按固定格式序列化');
-    assert.deepEqual(await served('doclight-default'), ['doclight-default-welcome', 'doclight-default-guide', 'doclight-default-changelog']);
+    assert.deepEqual(await served('doclight-default'), ['doclight-default-welcome', 'doclight-default-guide', 'doclight-default-latex', 'doclight-default-changelog']);
 
     // guide is the middle entry: the regression made it fall behind the manual order entirely.
     assert.equal((await api('pages/doclight-default-guide', 'PUT', { slug: 'intro' })).status, 200);
     let index = templateSpace();
-    assert.deepEqual(index.order, ['welcome', 'intro', 'changelog'], '内置空间改名后模板 order 指向新文件名且位置不变');
+    assert.deepEqual(index.order, ['welcome', 'intro', 'latex', 'changelog'], '内置空间改名后模板 order 指向新文件名且位置不变');
     assert.equal(index.home, 'welcome', '未被改名的 home 不受影响');
-    assert.deepEqual(await served('doclight-default'), ['doclight-default-welcome', 'doclight-default-intro', 'doclight-default-changelog']);
+    assert.deepEqual(await served('doclight-default'), ['doclight-default-welcome', 'doclight-default-intro', 'doclight-default-latex', 'doclight-default-changelog']);
     assert.equal(fs.existsSync(path.join(template, 'pages', 'guide.md')), false);
     assert.ok(fs.existsSync(path.join(template, 'pages', 'intro.md')));
 
     // The home pointer follows a rename of the home page, together with its order entry.
     assert.equal((await api('pages/doclight-default-welcome', 'PUT', { slug: 'hello' })).status, 200);
     index = templateSpace();
-    assert.deepEqual(index.order, ['hello', 'intro', 'changelog'], '改名主页时 order 与 home 一起跟随');
+    assert.deepEqual(index.order, ['hello', 'intro', 'latex', 'changelog'], '改名主页时 order 与 home 一起跟随');
     assert.equal(index.home, 'hello');
     const builtIn = await servedSpace('doclight-default');
     assert.equal(builtIn.home, 'doclight-default-hello');
-    assert.deepEqual(builtIn.order, ['doclight-default-hello', 'doclight-default-intro', 'doclight-default-changelog'], 'API 中的 order 翻译成虚拟 slug');
+    assert.deepEqual(builtIn.order, ['doclight-default-hello', 'doclight-default-intro', 'doclight-default-latex', 'doclight-default-changelog'], 'API 中的 order 翻译成虚拟 slug');
     assert.equal(builtIn.sort, 'manual');
 
     // Refused and no-op renames leave the template index byte-identical.

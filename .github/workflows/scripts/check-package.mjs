@@ -13,10 +13,31 @@
  *   node .github/workflows/scripts/check-package.mjs
  */
 import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+const katexDist = path.join(root, 'node_modules/katex/dist');
+
+function relativeFiles(dir, prefix = '') {
+  return fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const name = prefix ? `${prefix}/${entry.name}` : entry.name;
+    return entry.isDirectory() ? relativeFiles(path.join(dir, entry.name), name) : [name];
+  });
+}
+
+/**
+ * The build copies KaTeX's stylesheet and font family from the installed dependency into
+ * `public/katex/`. Deriving the expected list from that distribution keeps the package check
+ * exact without hard-coding every font file that KaTeX ships.
+ */
+function expectedKatexFiles() {
+  return [
+    'public/katex/katex.min.css',
+    ...relativeFiles(path.join(katexDist, 'fonts')).map((name) => `public/katex/fonts/${name}`),
+  ];
+}
 
 const EXPECTED = [
   'README.md',
@@ -32,8 +53,10 @@ const EXPECTED = [
   'public/assets/favicon.svg',
   'public/index.html',
   'public/style.css',
+  ...expectedKatexFiles(),
   'template/pages/changelog.md',
   'template/pages/guide.md',
+  'template/pages/latex.md',
   'template/pages/welcome.md',
   'template/spaces.json',
 ];

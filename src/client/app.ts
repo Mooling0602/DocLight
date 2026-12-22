@@ -4,7 +4,7 @@
    Page content is Markdown; the reading view renders it and the editor converts both ways.
    ============================================================ */
 import DOMPurify from 'dompurify';
-import { htmlToMarkdown, markdownToHtml } from '../markdown.js';
+import { htmlToMarkdown, markdownToHtml, renderFormula } from '../markdown.js';
 import { DEFAULT_SORT, SORT_KEYS, SORT_LABELS, pageNeighbors } from '../sort.js';
 import type { SortKey } from '../sort.js';
 import { createMarkdownEditor } from './source-editor.js';
@@ -287,6 +287,10 @@ const BUILT_IN_CONFLICT = '数据目录中已有空间 doclight-default，请先
 let builtInConflict = false;
 let builtInConflictMessage = BUILT_IN_CONFLICT;
 let appBooted = false;
+let sourceEvents: EventSource | null = null;
+let sourceSyncBusy = false;
+let sourceSyncPending = false;
+let editBaseline: Page | null = null;
 
 function isBuiltInConflict(err: any): boolean {
   return err?.status === 503 && err.errorCode === 'BUILT_IN_SLUG_CONFLICT';
@@ -340,7 +344,17 @@ const el = {
   titleInput: $('#title-input'),
   empty: $('#empty-state'),
   toolbarWrap: $('#toolbar-wrap'),
+  scrollArea: $('.scroll-area'),
   modalRoot: $('#modal-root'),
+  formulaPopover: $('#formula-popover'),
+  formulaTitle: $('#formula-title'),
+  formulaInput: $('#formula-input'),
+  formulaPreview: $('#formula-preview'),
+  formulaError: $('#formula-error'),
+  formulaApply: $('#formula-apply'),
+  formulaDelete: $('#formula-delete'),
+  formulaKindPicker: $('#formula-kind-picker'),
+  formulaKindLabel: $('#formula-kind-label'),
   toasts: $('#toasts'),
 };
 
@@ -396,6 +410,35 @@ function confirmModal({ title, desc, ok = '确定', danger = false }: { title: s
     $('[data-x=no]', m).onclick = () => finish(false);
     $('[data-x=ok]', m).focus();
     $('[data-x=ok]', m).onclick = () => finish(true);
+  });
+}
+
+type SourceConflictChoice = 'continue' | 'discard' | 'overwrite';
+
+/** Guard a save when the page file changed after the editor captured its baseline. */
+function sourceConflictModal(): Promise<SourceConflictChoice> {
+  return new Promise(resolve => {
+    let done = false;
+    const finish = (choice: SourceConflictChoice) => {
+      if (done) return;
+      done = true;
+      closeModal();
+      resolve(choice);
+    };
+    activeModalDone = () => finish('continue');
+    const m = openModal(`
+      <h3>源文件已在后台更新</h3>
+      <p class="desc">此页面在你编辑期间发生了变化。覆盖保存会替换后台更新；放弃草稿会载入最新源文件。</p>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" data-x="continue">继续编辑</button>
+        <button class="btn btn-primary" data-x="discard">放弃草稿</button>
+        <button class="btn btn-danger" data-x="overwrite">覆盖保存</button>
+      </div>`);
+    $('[data-x="continue"]', m).onclick = () => finish('continue');
+    $('[data-x="discard"]', m).onclick = () => finish('discard');
+    $('[data-x="overwrite"]', m).onclick = () => finish('overwrite');
+    // Enter/Escape keeps editing, so an accidental keypress cannot overwrite the source.
+    $('[data-x="continue"]', m).focus();
   });
 }
 
@@ -1120,6 +1163,92 @@ function renderArticle(page) {
   renderSidebar(el.search.value);
 }
 
+function samePageSource(a: Page, b: Page): boolean {
+  return a.slug === b.slug && a.space === b.space && a.parent === b.parent &&
+    a.title === b.title && a.content === b.content && a.createdAt === b.createdAt &&
+    a.updatedAt === b.updatedAt && !!a.unclosedFrontMatter === !!b.unclosedFrontMatter;
+}
+
+/** Compare the parts a save could overwrite; timestamp-only touches need no conflict prompt. */
+function sameEditableSource(a: Page, b: Page): boolean {
+  return a.slug === b.slug && a.space === b.space && a.parent === b.parent &&
+    a.title === b.title && a.content === b.content &&
+    !!a.unclosedFrontMatter === !!b.unclosedFrontMatter;
+}
+
+function rememberPageMeta(page: Page): void {
+  const meta = S.pages.find(p => p.slug === page.slug);
+  if (!meta) return;
+  meta.space = page.space;
+  meta.parent = page.parent;
+  meta.title = page.title;
+  meta.createdAt = page.createdAt;
+  meta.updatedAt = page.updatedAt;
+}
+
+/**
+ * Reconcile the open reading view with disk after the server reports a source change. The tree
+ * and current detail are fetched together so sidebar labels, ordering, breadcrumbs, the document
+ * title and the article body all change as one snapshot. An active editor owns its draft: any
+ * notification during editing is deferred until exitEdit, where it is applied only after the
+ * editor has released the page.
+ */
+async function syncFromSource(): Promise<void> {
+  if (!appBooted) return;
+  if (!el.editWrap.hidden) { sourceSyncPending = true; return; }
+  if (sourceSyncBusy) { sourceSyncPending = true; return; }
+  sourceSyncBusy = true;
+  try {
+    do {
+      sourceSyncPending = false;
+      const observed = S.page;
+      const [tree, page] = await Promise.all([
+        api<TreeResponse>('tree').catch(() => null),
+        observed ? api<Page>('pages/' + encodeURIComponent(observed.slug)).catch(() => null) : Promise.resolve(null),
+      ]);
+      if (!appBooted || !el.editWrap.hidden) { sourceSyncPending = true; break; }
+      if (S.page !== observed) { sourceSyncPending = true; continue; }
+
+      let treeChanged = false;
+      if (tree) {
+        const nextSpaces = tree.spaces || [];
+        const nextPages = tree.pages || [];
+        treeChanged = JSON.stringify(S.spaces) !== JSON.stringify(nextSpaces) ||
+          JSON.stringify(S.pages) !== JSON.stringify(nextPages);
+        if (treeChanged) {
+          S.spaces = nextSpaces;
+          S.pages = nextPages;
+          if (S.space) S.space = S.spaces.find(s => s.slug === S.space.slug) || S.space;
+        }
+      }
+
+      if (observed && page && !samePageSource(observed, page)) {
+        S.page = page;
+        rememberPageMeta(page);
+        renderArticle(page);
+      } else if (treeChanged) {
+        if (S.page) renderArticle(S.page);
+        else if (S.space) renderSpace(S.space);
+        else renderHome();
+      }
+    } while (sourceSyncPending && el.editWrap.hidden);
+  } finally {
+    sourceSyncBusy = false;
+    if (sourceSyncPending && el.editWrap.hidden) void syncFromSource();
+  }
+}
+
+/**
+ * EventSource reconnects on its own. Opening a fresh connection also runs a reconciliation,
+ * which catches edits missed while the browser was asleep or briefly disconnected.
+ */
+function connectSourceEvents(): void {
+  if (sourceEvents || typeof EventSource === 'undefined') return;
+  sourceEvents = new EventSource(withBase('/api/events'));
+  sourceEvents.addEventListener('open', () => { void syncFromSource(); });
+  sourceEvents.addEventListener('source', () => { void syncFromSource(); });
+}
+
 /* ============================================================
    Editor core
    ============================================================ */
@@ -1134,21 +1263,398 @@ let visualBaseline = '';
 let savedVisualRange: Range | null = null;
 let visualGeneration = 0;
 
+type FormulaEditorState =
+  | { kind: 'edit'; formula: Element; display: boolean; generation: number; anchor: Element }
+  | { kind: 'insert'; range: Range; display: boolean; generation: number; anchor: Element };
+
+let formulaState: FormulaEditorState | null = null;
+
 function clearVisualSelection() {
+  closeFormulaPopover();
   savedVisualRange = null;
   visualGeneration++;
+}
+
+function formulaContainingNode(node: Node | null): Element | null {
+  if (!node) return null;
+  const element = node.nodeType === Node.ELEMENT_NODE ? node as Element : node.parentElement;
+  const formula = element?.closest('.doclight-math[data-math-source]');
+  return formula && el.editor.contains(formula) ? formula : null;
+}
+
+function rangeTouchesFormula(range: Range): boolean {
+  return !!formulaContainingNode(range.startContainer) || !!formulaContainingNode(range.endContainer);
 }
 
 function rememberVisualSelection() {
   const sel = getSelection();
   if (el.editWrap.hidden || S.editMode !== 'visual' || !sel?.rangeCount) return;
   const range = sel.getRangeAt(0);
-  if (el.editor.contains(range.startContainer) && el.editor.contains(range.endContainer)) {
+  if (el.editor.contains(range.startContainer) && el.editor.contains(range.endContainer) && !rangeTouchesFormula(range)) {
     savedVisualRange = range.cloneRange();
   }
 }
 
 el.editor.addEventListener('blur', rememberVisualSelection);
+
+/* ---------------- Visual formula editor ---------------- */
+type FormulaOpenOptions =
+  | { kind: 'edit'; formula: Element; display: boolean; tex: string; anchor: Element }
+  | { kind: 'insert'; range: Range; display: boolean; tex: string; anchor: Element };
+
+function formulaSourceToTex(source: string, display: boolean): string {
+  const text = String(source || '').trim();
+  const delimiter = display ? '$$' : '$';
+  if (text.length >= delimiter.length * 2 && text.startsWith(delimiter) && text.endsWith(delimiter)) {
+    return text.slice(delimiter.length, text.length - delimiter.length).trim();
+  }
+  return text;
+}
+
+function annotateFormula(formula: Element): void {
+  const display = formula.classList.contains('doclight-math-block');
+  const tex = formulaSourceToTex(formula.getAttribute('data-math-source') || '', display);
+  const label = tex.length > 80 ? tex.slice(0, 77) + '…' : tex;
+  // DOMPurify strips editing attributes; restore the atomic boundary so the caret cannot
+  // enter KaTeX's generated DOM while the surrounding editor remains contenteditable.
+  formula.setAttribute('contenteditable', 'false');
+  formula.setAttribute('role', 'button');
+  formula.setAttribute('tabindex', '0');
+  formula.setAttribute('title', '点击编辑公式');
+  formula.setAttribute('aria-label', `编辑公式：${label}`);
+}
+
+function annotateEditorFormulas(): void {
+  $$('.doclight-math[data-math-source]', el.editor).forEach(annotateFormula);
+}
+
+function hasUnescapedDollar(tex: string): boolean {
+  let slashes = 0;
+  for (const ch of tex) {
+    if (ch === '\\') { slashes++; continue; }
+    if (ch === '$' && slashes % 2 === 0) return true;
+    slashes = 0;
+  }
+  return false;
+}
+
+function validateFormulaSource(tex: string, display: boolean): string {
+  if (!tex) return '请输入公式内容';
+  if (tex.length > 16 * 1024) return '公式过长（最多 16 KB）';
+  if (hasUnescapedDollar(tex)) return '公式中不能包含未转义的 $，请使用 \\$';
+  if (!display && /[\r\n]/.test(tex)) return '行内公式不能换行，请切换为块级公式';
+  return '';
+}
+
+function showFormulaError(message: string): void {
+  el.formulaError.textContent = message;
+  el.formulaError.hidden = !message;
+}
+
+function buildFormulaElement(tex: string, display: boolean): Element {
+  const template = document.createElement('template');
+  template.innerHTML = DOMPurify.sanitize(renderFormula(tex, display), PURIFY_OPTIONS);
+  const formula = template.content.firstElementChild;
+  if (!formula || !formula.classList.contains('doclight-math')) throw new Error('公式渲染失败');
+  annotateFormula(formula);
+  return formula;
+}
+
+function renderFormulaPreview(): void {
+  const tex = el.formulaInput.value.trim();
+  if (!tex) {
+    el.formulaPreview.innerHTML = '<span class="formula-preview-empty">公式预览</span>';
+    return;
+  }
+  try {
+    el.formulaPreview.innerHTML = DOMPurify.sanitize(renderFormula(tex, formulaState?.display ?? false), PURIFY_OPTIONS);
+  } catch {
+    el.formulaPreview.innerHTML = '<span class="formula-preview-empty">无法预览公式</span>';
+  }
+}
+
+function syncFormulaKind(): void {
+  const display = formulaState?.display ?? false;
+  const editing = formulaState?.kind === 'edit';
+  el.formulaKindPicker.hidden = editing;
+  el.formulaKindLabel.hidden = !editing;
+  if (editing) el.formulaKindLabel.textContent = display ? '块级公式' : '行内公式';
+  $$('#formula-kind-picker [data-math-kind]').forEach(button => {
+    const on = button.dataset.mathKind === (display ? 'block' : 'inline');
+    button.classList.toggle('is-on', on);
+    button.setAttribute('aria-pressed', String(on));
+  });
+}
+
+function setFormulaDisplay(display: boolean): void {
+  if (!formulaState || formulaState.kind === 'edit') return;
+  formulaState.display = display;
+  syncFormulaKind();
+  renderFormulaPreview();
+}
+
+function positionFormulaPopover(): void {
+  if (!formulaState || el.formulaPopover.hidden) return;
+  const anchor = formulaState.anchor;
+  if (!anchor.isConnected) { closeFormulaPopover(); return; }
+  const rect = anchor.getBoundingClientRect();
+  const viewportW = window.innerWidth || document.documentElement.clientWidth || 1024;
+  const viewportH = window.innerHeight || document.documentElement.clientHeight || 768;
+  const bounds = el.scrollArea.getBoundingClientRect();
+  const hasBounds = bounds.width > 0 && bounds.height > 0;
+  const boundLeft = hasBounds ? Math.max(0, bounds.left) : 0;
+  const boundRight = hasBounds ? Math.min(viewportW, bounds.right) : viewportW;
+  const boundTop = hasBounds ? Math.max(0, bounds.top) : 0;
+  const boundBottom = hasBounds ? Math.min(viewportH, bounds.bottom) : viewportH;
+  const gap = 10, margin = 12;
+  const availableWidth = Math.max(0, boundRight - boundLeft - margin * 2);
+  el.formulaPopover.style.width = '';
+  const naturalWidth = el.formulaPopover.offsetWidth || Math.min(380, viewportW - margin * 2);
+  const width = availableWidth > 0 ? Math.min(naturalWidth, availableWidth) : naturalWidth;
+  if (availableWidth > 0 && width < naturalWidth) el.formulaPopover.style.width = width + 'px';
+  const height = el.formulaPopover.offsetHeight || 250;
+  const minLeft = boundLeft + margin;
+  const maxLeft = Math.max(minLeft, boundRight - margin - width);
+  const left = Math.min(Math.max(rect.left + rect.width / 2 - width / 2, minLeft), maxLeft);
+  const minTop = boundTop + margin;
+  const maxTop = Math.max(minTop, boundBottom - margin - height);
+  let top = rect.bottom + gap;
+  let placement = 'below';
+  if (top + height > boundBottom - margin && rect.top - gap - height >= minTop) {
+    top = rect.top - gap - height;
+    placement = 'above';
+  }
+  top = Math.max(minTop, Math.min(top, maxTop));
+  el.formulaPopover.dataset.placement = placement;
+  el.formulaPopover.style.left = Math.round(left) + 'px';
+  el.formulaPopover.style.top = Math.round(top) + 'px';
+  const arrowX = Math.max(18, Math.min(width - 18, rect.left + rect.width / 2 - left));
+  el.formulaPopover.style.setProperty('--formula-arrow-x', Math.round(arrowX) + 'px');
+}
+
+function openFormulaPopover(options: FormulaOpenOptions): void {
+  formulaState = options.kind === 'edit'
+    ? { kind: 'edit', formula: options.formula, display: options.display, generation: visualGeneration, anchor: options.anchor }
+    : { kind: 'insert', range: options.range.cloneRange(), display: options.display, generation: visualGeneration, anchor: options.anchor };
+  el.formulaTitle.textContent = options.kind === 'edit' ? '编辑公式' : '插入公式';
+  el.formulaInput.value = options.tex;
+  el.formulaApply.textContent = options.kind === 'edit' ? '更新' : '插入';
+  el.formulaDelete.hidden = options.kind !== 'edit';
+  showFormulaError('');
+  syncFormulaKind();
+  renderFormulaPreview();
+  el.formulaPopover.hidden = false;
+  positionFormulaPopover();
+  el.formulaInput.focus();
+  el.formulaInput.setSelectionRange(options.tex.length, options.tex.length);
+}
+
+function closeFormulaPopover(): void {
+  formulaState = null;
+  el.formulaPopover.hidden = true;
+  el.formulaInput.value = '';
+  el.formulaPreview.innerHTML = '';
+  showFormulaError('');
+}
+
+function openFormulaForElement(formula: Element): void {
+  const display = formula.classList.contains('doclight-math-block');
+  const source = formula.getAttribute('data-math-source') || '';
+  openFormulaPopover({
+    kind: 'edit',
+    formula,
+    display,
+    tex: formulaSourceToTex(source, display),
+    anchor: formula,
+  });
+}
+
+function openFormulaForInsert(anchor: Element): void {
+  const selection = getSelection();
+  const currentRange = document.activeElement === el.editor && selection?.rangeCount ? selection.getRangeAt(0) : null;
+  const range = (currentRange || savedVisualRange)?.cloneRange();
+  if (!selection || !range || !el.editor.contains(range.startContainer) || !el.editor.contains(range.endContainer)) {
+    toast('请先将光标放在编辑区内');
+    return;
+  }
+  openFormulaPopover({ kind: 'insert', range, display: false, tex: '', anchor });
+}
+
+function isEmptyEditorBlock(block: Element): boolean {
+  return /^(P|H[1-6])$/.test(block.tagName)
+    && !(block.textContent || '').trim()
+    && !block.querySelector('img, hr, table, pre, ul, ol, blockquote, .doclight-math');
+}
+
+function insertBlockFormula(formula: Element, range: Range): void {
+  if (range.startContainer === el.editor) {
+    const after = el.editor.childNodes[range.startOffset];
+    if (after instanceof Element && isEmptyEditorBlock(after)) { after.replaceWith(formula); return; }
+    if (after) { el.editor.insertBefore(formula, after); return; }
+    el.editor.appendChild(formula);
+    return;
+  }
+  let block: Node | null = range.startContainer.nodeType === Node.TEXT_NODE
+    ? range.startContainer.parentNode
+    : range.startContainer;
+  while (block && block.parentNode !== el.editor) block = block.parentNode;
+  if (block instanceof Element && block.parentNode === el.editor) {
+    if (isEmptyEditorBlock(block)) block.replaceWith(formula);
+    else block.after(formula);
+  } else {
+    el.editor.appendChild(formula);
+  }
+}
+
+function setCaretBesideFormula(formula: Element, after: boolean): void {
+  el.editor.focus();
+  const range = document.createRange();
+  const sibling = after ? formula.nextSibling : formula.previousSibling;
+  const text = sibling?.nodeType === Node.TEXT_NODE ? sibling.textContent || '' : '';
+  if (text) {
+    range.setStart(sibling, after ? 0 : text.length);
+  } else if (after) {
+    range.setStartAfter(formula);
+  } else {
+    range.setStartBefore(formula);
+  }
+  range.collapse(true);
+  const selection = getSelection();
+  selection?.removeAllRanges();
+  selection?.addRange(range);
+}
+
+function placeCaretAfterFormula(formula: Element): void {
+  setCaretBesideFormula(formula, true);
+}
+
+function applyFormulaPopover(): boolean {
+  if (!formulaState) return false;
+  const state = formulaState;
+  const tex = el.formulaInput.value.trim();
+  const error = validateFormulaSource(tex, state.display);
+  if (error) {
+    showFormulaError(error);
+    el.formulaInput.focus();
+    return false;
+  }
+  if (state.generation !== visualGeneration || el.editWrap.hidden || S.editMode !== 'visual') {
+    toast('编辑位置已失效，请重新打开公式编辑器');
+    closeFormulaPopover();
+    return false;
+  }
+  let formula: Element;
+  try {
+    formula = buildFormulaElement(tex, state.display);
+  } catch {
+    showFormulaError('公式渲染失败，请检查 TeX 内容');
+    return false;
+  }
+  if (state.kind === 'edit') {
+    if (!state.formula.isConnected || !el.editor.contains(state.formula)) {
+      toast('公式已不在编辑区内，请重新打开');
+      closeFormulaPopover();
+      return false;
+    }
+    state.formula.replaceWith(formula);
+  } else {
+    if (!el.editor.contains(state.range.startContainer) || !el.editor.contains(state.range.endContainer)) {
+      toast('编辑位置已失效，请重新打开公式编辑器');
+      closeFormulaPopover();
+      return false;
+    }
+    if (state.display) insertBlockFormula(formula, state.range);
+    else {
+      state.range.deleteContents();
+      state.range.insertNode(formula);
+    }
+  }
+  closeFormulaPopover();
+  markDirty();
+  placeCaretAfterFormula(formula);
+  refreshToolbarState();
+  return true;
+}
+
+function deleteEditedFormula(): void {
+  if (formulaState?.kind !== 'edit') return;
+  const formula = formulaState.formula;
+  if (!formula.isConnected || !el.editor.contains(formula)) { closeFormulaPopover(); return; }
+  const parent = formula.parentElement;
+  const next = formula.nextSibling;
+  const previous = formula.previousSibling;
+  formula.remove();
+  closeFormulaPopover();
+  markDirty();
+  el.editor.focus();
+  const range = document.createRange();
+  if (next?.isConnected) range.setStartBefore(next);
+  else if (previous?.isConnected) range.setStartAfter(previous);
+  else if (parent) { range.selectNodeContents(parent); range.collapse(false); }
+  else { range.selectNodeContents(el.editor); range.collapse(false); }
+  range.collapse(true);
+  const selection = getSelection();
+  selection?.removeAllRanges();
+  selection?.addRange(range);
+  refreshToolbarState();
+}
+
+function cancelFormulaPopover(): void {
+  const state = formulaState;
+  closeFormulaPopover();
+  if (state?.kind === 'edit' && state.formula.isConnected && el.editor.contains(state.formula)) {
+    const selection = getSelection();
+    const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
+    if (!range || !el.editor.contains(range.startContainer) || !el.editor.contains(range.endContainer) || rangeTouchesFormula(range)) {
+      placeCaretAfterFormula(state.formula);
+      return;
+    }
+  }
+  el.editor.focus();
+  if (state?.kind === 'insert' && el.editor.contains(state.range.startContainer) && el.editor.contains(state.range.endContainer)) {
+    const trappedFormula = state.range.collapsed ? formulaContainingNode(state.range.startContainer) : null;
+    if (trappedFormula) {
+      placeCaretAfterFormula(trappedFormula);
+      return;
+    }
+    const selection = getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(state.range);
+  }
+}
+
+el.formulaInput.addEventListener('input', renderFormulaPreview);
+el.formulaInput.addEventListener('keydown', e => {
+  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+    e.preventDefault();
+    applyFormulaPopover();
+    return;
+  }
+  if (e.key === 'Enter' && !e.shiftKey && formulaState && !formulaState.display) {
+    e.preventDefault();
+    applyFormulaPopover();
+  }
+});
+el.formulaPopover.addEventListener('click', e => {
+  const target = e.target instanceof Element ? e.target.closest('button') : null;
+  if (!target || !el.formulaPopover.contains(target)) return;
+  const kind = target.dataset.mathKind;
+  if (kind) { setFormulaDisplay(kind === 'block'); return; }
+  switch (target.dataset.formulaAction) {
+    case 'apply': applyFormulaPopover(); break;
+    case 'delete': deleteEditedFormula(); break;
+    case 'cancel': cancelFormulaPopover(); break;
+  }
+});
+document.addEventListener('pointerdown', e => {
+  if (!formulaState || !(e.target instanceof Node)) return;
+  if (el.formulaPopover.contains(e.target)) return;
+  if (e.target instanceof Element && e.target.closest('#btn-save')) return;
+  if (formulaState.kind === 'edit' && formulaState.formula.contains(e.target)) return;
+  closeFormulaPopover();
+});
+window.addEventListener('resize', () => { if (formulaState) positionFormulaPopover(); });
+el.scrollArea.addEventListener('scroll', () => { if (formulaState) positionFormulaPopover(); }, { passive: true });
 
 function destroySourceEditor() {
   sourceGeneration++;
@@ -1222,6 +1728,7 @@ function setEditMode(mode: EditMode, focus = true) {
 
   if (visual) {
     el.editor.innerHTML = renderMarkdown(markdown);
+    annotateEditorFormulas();
     visualBaseline = el.editor.innerHTML;
     if (focus) placeCaretEnd(el.editor);
     setTimeout(() => refreshToolbarState(), 50);
@@ -1262,6 +1769,7 @@ function enterEdit(focus = true) {
   if (!S.page) return;
   if (S.page.unclosedFrontMatter) { toast('页面开头的元数据围栏未闭合，请先检查原始文件；为保护内容，暂不能编辑。', 6000); return; }
   if (pageContentLocked(spaceBySlug(S.page.space))) { toast('空间已锁定，请先解锁'); return; }
+  editBaseline = { ...S.page };
   S.dirty = false;
   clearVisualSelection();
   // The editor always goes full width, unaffected by the reading-view cap
@@ -1282,6 +1790,7 @@ function enterEdit(focus = true) {
   markdownDraft = S.page.content || '';
   S.editMode = 'visual';
   el.editor.innerHTML = renderMarkdown(markdownDraft);
+  annotateEditorFormulas();
   visualBaseline = el.editor.innerHTML;
   el.editor.hidden = false;
   el.sourcePanel.hidden = true;
@@ -1296,20 +1805,42 @@ async function exitEdit(reloadFromPage) {
   if (reloadFromPage && S.page) {
     try { S.page = await api<Page>('pages/' + encodeURIComponent(S.page.slug)); } catch { /* keep */ }
   }
+  editBaseline = null;
   S.dirty = false;
   if (S.page) renderArticle(S.page);
+  if (sourceSyncPending && el.editWrap.hidden) void syncFromSource();
 }
 
 async function saveDoc() {
   if (!S.page) return;
   if (pageContentLocked(spaceBySlug(S.page.space))) { toast('空间已锁定，请先解锁；编辑内容仍保留', 4000); return; }
   if (!S.dirty) { await exitEdit(false); return; }
-  const title = el.titleInput.value.trim() || '无标题页面';
-  // Storage is Markdown regardless of the active surface: the visual editor is serialised,
-  // the Markdown editor is already raw text.
-  const content = currentMarkdown();
   el.btnSave.disabled = true;
   try {
+    const baseline = editBaseline || { ...S.page };
+    let latest: Page;
+    try {
+      latest = await api<Page>('pages/' + encodeURIComponent(S.page.slug));
+    } catch (err) {
+      toast('无法确认源文件版本，已取消保存：' + (err.message || '读取失败'), 4000);
+      return;
+    }
+    if (!sameEditableSource(baseline, latest)) {
+      const choice = await sourceConflictModal();
+      if (choice === 'continue') return;
+      if (choice === 'discard') {
+        S.page = latest;
+        rememberPageMeta(latest);
+        await exitEdit(false);
+        toast('已放弃草稿并载入最新源文件');
+        return;
+      }
+    }
+
+    const title = el.titleInput.value.trim() || '无标题页面';
+    // Storage is Markdown regardless of the active surface: the visual editor is serialised,
+    // the Markdown editor is already raw text.
+    const content = currentMarkdown();
     const updated = await api<Page>('pages/' + encodeURIComponent(S.page.slug), {
       method: 'PUT',
       body: JSON.stringify({ title, content }),
@@ -1545,6 +2076,22 @@ el.editor.addEventListener('paste', e => {
 });
 
 el.editor.addEventListener('keydown', e => {
+  if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    const selection = getSelection();
+    const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
+    const trappedFormula = range?.collapsed ? formulaContainingNode(range.startContainer) : null;
+    if (trappedFormula) {
+      e.preventDefault();
+      setCaretBesideFormula(trappedFormula, e.key === 'ArrowRight');
+      return;
+    }
+  }
+  const formula = e.target instanceof Element ? e.target.closest('.doclight-math[data-math-source]') : null;
+  if (formula && el.editor.contains(formula) && (e.key === 'Enter' || e.key === ' ')) {
+    e.preventDefault();
+    openFormulaForElement(formula);
+    return;
+  }
   if (e.key !== 'Tab') return;
   e.preventDefault();
   const inPre = getSelection()?.anchorNode?.parentElement?.closest('pre');
@@ -1556,6 +2103,18 @@ el.editor.addEventListener('keydown', e => {
     document.execCommand('indent');
   }
   markDirty();
+});
+
+el.editor.addEventListener('click', e => {
+  if (S.editMode !== 'visual') return;
+  const formula = e.target instanceof Element ? e.target.closest('.doclight-math[data-math-source]') : null;
+  if (!formula || !el.editor.contains(formula)) return;
+  e.preventDefault();
+  if (formulaState?.kind === 'edit' && formulaState.formula === formula) {
+    el.formulaInput.focus();
+    return;
+  }
+  openFormulaForElement(formula);
 });
 
 /* Toolbar event dispatch */
@@ -1572,10 +2131,11 @@ $('#toolbar').addEventListener('click', async e => {
     if (tip) toast(tip, 1400);
   }
   const cmd = btn.dataset.cmd;
-  if (cmd !== 'createlink') el.editor.focus();
+  if (cmd !== 'createlink' && cmd !== 'insertformula') el.editor.focus();
 
   switch (cmd) {
     case 'inlinecode': surroundInlineCode(); break;
+    case 'insertformula': openFormulaForInsert(btn); break;
     case 'createlink': await cmdLink(); break;
     case 'insertimage': await cmdImage(); break;
     case 'removeFormat': clearFormatting(); break;
@@ -2829,7 +3389,10 @@ $('#btn-edit').addEventListener('click', () => {
   if (!S.authed) { showLoginDialog({ setup: S.authSetup, then: () => enterEdit(true) }); return; }
   enterEdit(true);
 });
-$('#btn-save').addEventListener('click', () => saveDoc());
+$('#btn-save').addEventListener('click', () => {
+  if (formulaState && !applyFormulaPopover()) return;
+  saveDoc();
+});
 $('#btn-cancel').addEventListener('click', tryCancelEdit);
 
 $('#mode-toggle').addEventListener('click', e => {
@@ -2882,11 +3445,15 @@ document.addEventListener('keydown', e => {
   const mod = e.metaKey || e.ctrlKey;
   if (mod && e.key.toLowerCase() === 's') {
     e.preventDefault();
-    if (!el.editWrap.hidden) saveDoc();
+    if (!el.editWrap.hidden) {
+      if (formulaState && !applyFormulaPopover()) return;
+      saveDoc();
+    }
     return;
   }
   if (e.key === 'Escape') {
     if (!el.modalRoot.hidden) { activeModalDone?.(); return; }
+    if (formulaState) { cancelFormulaPopover(); return; }
     if (!$('#menu-theme').hidden || !$('#menu-page').hidden || !rowMenu.hidden) { closeMenus(null); return; }
     if (document.body.classList.contains('side-open')) { toggleDrawer(false); return; }
     if (!el.editWrap.hidden) tryCancelEdit();
@@ -2969,4 +3536,5 @@ function enhanceFilingBadges(): void {
   await refreshAuthState();
   appBooted = true;
   await route();
+  connectSourceEvents();
 })();

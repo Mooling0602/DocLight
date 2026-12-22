@@ -38,6 +38,22 @@ assert.match(toolbarRule, /width:\s*fit-content/, '#toolbar 应收缩到按钮�
 assert.match(toolbarRule, /margin-inline:\s*auto/, '#toolbar 应水平居中');
 assert.match(toolbarRule, /max-width:\s*100%/, '#toolbar 应限制最大宽度以免溢出');
 
+// The formula button joins the existing icon group, so its glyph must use the same
+// 24-unit viewBox and 16px box as the other SVG icons instead of a larger font glyph.
+const formulaButton = toolbar!.querySelector<HTMLButtonElement>('[data-cmd="insertformula"]');
+assert.ok(formulaButton, '工具栏应包含公式按钮');
+assert.equal(formulaButton.previousElementSibling?.getAttribute('data-val'), 'pre', '公式按钮应紧跟在代码块之后');
+assert.equal(formulaButton.nextElementSibling?.getAttribute('data-cmd'), 'createlink', '公式按钮后应紧接插入链接');
+for (const icon of toolbar!.querySelectorAll<SVGSVGElement>('.tbtn svg')) {
+  assert.equal(icon.getAttribute('viewBox'), '0 0 24 24', '工具栏图标应共用 24 单位坐标系');
+  assert.equal(icon.getAttribute('width'), '16', '工具栏图标宽度应为 16px');
+  assert.equal(icon.getAttribute('height'), '16', '工具栏图标高度应为 16px');
+}
+assert.equal(formulaButton.querySelector('span'), null, '公式图标不应再使用字体字形');
+assert.doesNotMatch(css, /\.tbtn\.formula-btn\b/, '公式按钮不应保留独立字号或字体');
+const toolbarButtonRule = css.match(/\.tbtn\s*\{([^}]*)\}/)?.[1] ?? '';
+assert.match(toolbarButtonRule, /display:\s*inline-grid;\s*place-items:\s*center/, '所有工具按钮应共用同一套居中规则');
+
 // The last button carries removeFormat; it must sit right after a separator, not be flung
 // to the far edge. Walk the DOM: previous element of the button is the divider, and the
 // element before that is the insertHorizontalRule command it logically continues.

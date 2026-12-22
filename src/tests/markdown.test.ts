@@ -112,6 +112,21 @@ assert.equal(sanitizeMarkdown(null), '');
     assert.equal(roundTrip(source), source, `公式必须经净化并保留源文：${source}`);
     assert.equal(roundTrip(roundTrip(source)), source, '重复保存公式应稳定');
   }
+  // KaTeX lacks these TeX packages; the fallback renderer must emit safe SVG and
+  // preserve the exact Markdown source through the editor round trip.
+  const extendedExamples = [
+    String.raw`$$\require{enclose}4 \enclose{longdiv}{52}$$`,
+    String.raw`行内 $\require{extpfeil}A \xtofrom[\text{对偶}]{\text{变换}} B$ 公式。`,
+    String.raw`$$\begin{CD}A @>a>> B\\ @V b V V= @VV c V\\ C @>>d> D\end{CD}$$`,
+  ];
+  for (const source of extendedExamples) {
+    const html = render(source);
+    assert.match(html, /data-math-renderer="mathjax"/, `扩展公式应使用 MathJax：${source}`);
+    assert.match(html, /<svg\b/, `扩展公式应输出 SVG：${source}`);
+    assert.doesNotMatch(html, /class="katex"/, `扩展公式不应退回 KaTeX：${source}`);
+    assert.equal(roundTrip(source), source, `扩展公式必须保留源文：${source}`);
+    assert.equal(roundTrip(roundTrip(source)), source, '扩展公式重复保存应稳定');
+  }
   const code = render('`$x$`\n\n```tex\n$$\nx\n$$\n```');
   assert.doesNotMatch(code, /doclight-math/, '代码内的美元符号不应被渲染');
   assert.doesNotMatch(render('\\$x$ 和 $ 未闭合'), /doclight-math/, '转义或不完整分隔符应保持文本');

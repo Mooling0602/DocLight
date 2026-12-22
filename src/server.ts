@@ -348,6 +348,86 @@ function readBuiltInTemplate(): Database | null {
   }
 }
 
+/* ------------------------------------------------- Source change notifications */
+
+/**
+ * Keep open reading pages in step with source files edited outside DocLight. The browser never
+ * polls: this endpoint holds an SSE connection, and local file watchers push one lightweight
+ * notification when a page file (or a space index) changes. The client still fetches the page
+ * on its own, so this channel never carries document content and needs no authentication.
+ */
+const sourceClients = new Set<ServerResponse>();
+const sourceWatchers: fs.FSWatcher[] = [];
+let sourceNotifyTimer: ReturnType<typeof setTimeout> | null = null;
+let sourceWatchersStarted = false;
+
+function notifySourceChange(): void {
+  for (const client of sourceClients) {
+    if (client.writableEnded || client.destroyed) { sourceClients.delete(client); continue; }
+    client.write('event: source\ndata: changed\n\n');
+  }
+}
+
+function queueSourceChange(): void {
+  if (sourceNotifyTimer) clearTimeout(sourceNotifyTimer);
+  sourceNotifyTimer = setTimeout(() => {
+    sourceNotifyTimer = null;
+    // The template reader normally notices mtime changes itself; clearing here also covers a
+    // filesystem with coarse timestamps so the fetch triggered by this event is never stale.
+    templateCache = null;
+    notifySourceChange();
+  }, 60);
+  sourceNotifyTimer.unref?.();
+}
+
+function watchSourceDirectory(dir: string, accept: (name: string) => boolean): void {
+  try {
+    const watcher = fs.watch(dir, { persistent: false }, (_event, filename) => {
+      const name = filename ? String(filename) : '';
+      if (accept(name)) queueSourceChange();
+    });
+    watcher.on('error', () => { /* a replaced directory must not take the server down */ });
+    sourceWatchers.push(watcher);
+  } catch {
+    // Watching is an enhancement; a platform or mount without fs.watch keeps normal reads working.
+  }
+}
+
+function startSourceWatchers(): void {
+  if (sourceWatchersStarted) return;
+  sourceWatchersStarted = true;
+  const dataPages = path.join(DATA_DIR, 'pages');
+  const templatePages = path.join(TEMPLATE_DIR, 'pages');
+  watchSourceDirectory(DATA_DIR, name => !name || name === 'spaces.json' || name === 'pages');
+  watchSourceDirectory(dataPages, () => true);
+  watchSourceDirectory(TEMPLATE_DIR, name => !name || name === 'spaces.json' || name === 'pages');
+  watchSourceDirectory(templatePages, () => true);
+}
+
+function serveSourceEvents(req: IncomingMessage, res: ServerResponse): void {
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    'Connection': 'keep-alive',
+    'X-Accel-Buffering': 'no',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  res.write(': connected\n\n');
+  res.flushHeaders?.();
+  sourceClients.add(res);
+
+  const ping = setInterval(() => {
+    if (!res.writableEnded && !res.destroyed) res.write(': ping\n\n');
+  }, 25_000);
+  ping.unref?.();
+  const cleanup = () => {
+    clearInterval(ping);
+    sourceClients.delete(res);
+  };
+  req.on('close', cleanup);
+  res.on('close', cleanup);
+}
+
 function readDb(pageFiles?: Map<string, PageFileSnapshot>): Database {
   // Same condition as startup: an index that exists but names no spaces cannot classify the pages,
   // and `storeExists` alone accepts it. Without this, an index emptied while the server is running
@@ -719,6 +799,12 @@ async function handleAuth(req: IncomingMessage, res: ServerResponse, parts: stri
 async function handleApi(req: IncomingMessage, res: ServerResponse, pathname: string, basePath: string): Promise<void> {
   const parts = pathname.split('/').filter(Boolean); // ['api','pages',':slug?']
   const key = parts[1] || '';
+
+  /* Read-only page-source notifications (SSE). */
+  if (key === 'events') {
+    if (req.method === 'GET') return serveSourceEvents(req, res);
+    return json(res, 405, { error: 'Method Not Allowed' });
+  }
 
   /* Auth endpoints */
   if (key === 'auth') return handleAuth(req, res, parts, basePath);
@@ -1323,6 +1409,7 @@ function listen(server: Server, port: number, retriesLeft: number, host?: string
 async function main(): Promise<void> {
   if (CONFIG.devMode) console.warn('· 警告：DOCLIGHT_DEV_MODE 已启用，已登录用户可直接修改内置模板源文件；公开监听存在风险');
   ensureData();
+  startSourceWatchers();
   // Finish a structural edit that was interrupted by a crash before serving any request.
   if (CONFIG.devMode) {
     try { recoverTemplateTransaction(templateDirs()); }

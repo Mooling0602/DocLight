@@ -14,6 +14,18 @@ import { Lexer, Marked, Tokenizer, type MarkedExtension, type Token, type Tokens
 import TurndownService from 'turndown';
 import { gfm } from 'turndown-plugin-gfm';
 import katex from 'katex';
+import { mathjax } from '@mathjax/src/js/mathjax.js';
+import { TeX } from '@mathjax/src/js/input/tex.js';
+import { SVG } from '@mathjax/src/js/output/svg.js';
+import { liteAdaptor } from '@mathjax/src/js/adaptors/liteAdaptor.js';
+import { RegisterHTMLHandler } from '@mathjax/src/js/handlers/html.js';
+import '@mathjax/src/js/input/tex/ams/AmsConfiguration.js';
+import '@mathjax/src/js/input/tex/amscd/AmsCdConfiguration.js';
+import '@mathjax/src/js/input/tex/boldsymbol/BoldsymbolConfiguration.js';
+import '@mathjax/src/js/input/tex/color/ColorConfiguration.js';
+import '@mathjax/src/js/input/tex/enclose/EncloseConfiguration.js';
+import '@mathjax/src/js/input/tex/extpfeil/ExtpfeilConfiguration.js';
+import '@mathjax/src/js/input/tex/newcommand/NewcommandConfiguration.js';
 
 /** Turndown options shared by every conversion site, so migration and editing stay identical. */
 const TURNDOWN_OPTIONS = {
@@ -111,7 +123,7 @@ const callout: MarkedExtension = {
   ],
 };
 
-/** Keep the original delimiters and TeX separate from KaTeX's presentational DOM. */
+/** Keep the original delimiters and TeX separate from the renderer's presentational DOM. */
 function escapeHtml(value: string): string {
   return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;').replace(/\r/g, '&#13;').replace(/\n/g, '&#10;');
@@ -122,13 +134,52 @@ interface MathToken extends Tokens.Generic {
   text: string;
 }
 
-function renderMath(token: MathToken, display: boolean): string {
+const MAX_MATH_LENGTH = 16 * 1024;
+// These commands live in MathJax's enclose, extpfeil, and amscd packages, which
+// KaTeX does not implement. Keep KaTeX as the default renderer and reserve the
+// MathJax path for formulas that actually need one of those packages.
+const MATHJAX_EXTENSION_SYNTAX = new RegExp(
+  '\\\\(?:enclose|xtofrom|xtwoheadrightarrow|xtwoheadleftarrow|xmapsto|xlongequal|Newextarrow)\\b'
+  + '|\\\\begin\\s*\\{\\s*CD\\s*\\}',
+);
+const MATHJAX_REQUIRE_SYNTAX = /\\require\s*\{\s*(?:enclose|extpfeil|amscd)\s*\}/g;
+
+const mathJaxAdaptor = liteAdaptor();
+RegisterHTMLHandler(mathJaxAdaptor);
+const mathJaxDocument = mathjax.document('', {
+  InputJax: new TeX({
+    packages: ['base', 'ams', 'amscd', 'boldsymbol', 'color', 'enclose', 'extpfeil', 'newcommand'],
+  }),
+  OutputJax: new SVG({ fontCache: 'none' }),
+});
+
+function renderWithMathJax(tex: string, display: boolean): string | null {
+  try {
+    // `\require` exists in the browser component loader, which is not used by this
+    // direct renderer. The required packages are already registered above, so the
+    // directive can be removed without changing the typeset result.
+    const source = tex.replace(MATHJAX_REQUIRE_SYNTAX, '').trim();
+    const node = mathJaxDocument.convert(source, { display });
+    return mathJaxAdaptor.innerHTML(node);
+  } catch {
+    return null;
+  }
+}
+
+function mathMarkup(rendered: string, raw: string, display: boolean, renderer: 'katex' | 'mathjax' | 'source'): string {
   const tag = display ? 'div' : 'span';
-  let rendered: string;
+  return `<${tag} class="doclight-math${display ? ' doclight-math-block' : ''}" data-math-source="${escapeHtml(raw)}" data-math-renderer="${renderer}" contenteditable="false">${rendered}</${tag}>`;
+}
+
+function renderMath(token: Pick<MathToken, 'raw' | 'text'>, display: boolean): string {
   try {
     // Bound work even for an untrusted document containing one enormous expression.
-    if (token.text.length > 16 * 1024) throw new Error('math expression too long');
-    rendered = katex.renderToString(token.text, {
+    if (token.text.length > MAX_MATH_LENGTH) throw new Error('math expression too long');
+    if (MATHJAX_EXTENSION_SYNTAX.test(token.text)) {
+      const rendered = renderWithMathJax(token.text, display);
+      if (rendered) return mathMarkup(rendered, token.raw, display, 'mathjax');
+    }
+    const rendered = katex.renderToString(token.text, {
       displayMode: display,
       throwOnError: false,
       trust: false,
@@ -136,11 +187,24 @@ function renderMath(token: MathToken, display: boolean): string {
       maxExpand: 1000,
       maxSize: 50,
     });
+    return mathMarkup(rendered, token.raw, display, 'katex');
   } catch {
     // Even a renderer failure must leave the source recoverable and safely displayed.
-    rendered = escapeHtml(token.raw);
+    return mathMarkup(escapeHtml(token.raw), token.raw, display, 'source');
   }
-  return `<${tag} class="doclight-math${display ? ' doclight-math-block' : ''}" data-math-source="${escapeHtml(token.raw)}" contenteditable="false">${rendered}</${tag}>`;
+}
+
+/** Serialise a standalone TeX expression with the delimiters the Markdown parser expects. */
+export function formulaMarkdown(tex: string, display: boolean): string {
+  const source = String(tex ?? '').trim();
+  if (!display) return '$' + source + '$';
+  return source.includes('\n') ? '$$\n' + source + '\n$$' : '$$' + source + '$$';
+}
+
+/** Render a standalone formula without running it through the full Markdown pipeline. */
+export function renderFormula(tex: string, display: boolean): string {
+  const source = String(tex ?? '').trim();
+  return renderMath({ raw: formulaMarkdown(source, display), text: source }, display);
 }
 
 const math: MarkedExtension = {
@@ -167,7 +231,7 @@ const math: MarkedExtension = {
       start(src) { const index = src.indexOf('$'); return index < 0 ? undefined : index; },
       tokenizer(src) {
         if (src[0] !== '$' || !src[1] || /[\s$]/.test(src[1])) return undefined;
-        for (let i = 1; i < src.length && i <= 16 * 1024 && src[i] !== '\n'; i++) {
+        for (let i = 1; i < src.length && i <= MAX_MATH_LENGTH && src[i] !== '\n'; i++) {
           if (src[i] === '\\') { i++; continue; }
           if (src[i] === '$') {
             if (!/\s/.test(src[i - 1]) && !/\d/.test(src[i + 1] || '')) {
@@ -210,6 +274,12 @@ function hasClass(node: unknown, name: string): boolean {
   return !!el && el.nodeType === 1 && !!el.classList?.contains(name);
 }
 
+function mathSourceMarkdown(node: Element): string | null {
+  if (!hasClass(node, 'doclight-math') || !node.hasAttribute('data-math-source')) return null;
+  const source = node.getAttribute('data-math-source') || '';
+  return hasClass(node, 'doclight-math-block') ? `\n\n${source.trim()}\n\n` : source;
+}
+
 function calloutTypeOf(node: unknown): CalloutType | null {
   for (const type of CALLOUT_TYPES) {
     if (hasClass(node, `callout-${type}`)) return type;
@@ -218,7 +288,17 @@ function calloutTypeOf(node: unknown): CalloutType | null {
 }
 
 function createTurndown(): TurndownService {
-  const td = new TurndownService(TURNDOWN_OPTIONS);
+  const td = new TurndownService({
+    ...TURNDOWN_OPTIONS,
+    blankReplacement: (_content, node) => {
+      // MathJax's SVG contains only paths, so its wrapper has empty textContent and
+      // Turndown treats it as blank before consulting rule filters. Recover the source
+      // from the wrapper here, where the node is already known to be blank.
+      const math = mathSourceMarkdown(node);
+      if (math !== null) return math;
+      return (node as HTMLElement & { isBlock?: boolean }).isBlock ? '\n\n' : '';
+    },
+  });
   // GFM covers tables and task list items. It is registered before the hand-written rules so
   // those still win where they overlap: the plugin treats `<s>` as strikethrough too, and the
   // explicit rule below keeps the delimiter stable across round-trips.
@@ -306,10 +386,7 @@ function createTurndown(): TurndownService {
   // outer source-bearing node. Never serialize KaTeX's visual or accessibility markup.
   td.addRule('math', {
     filter: (node) => hasClass(node, 'doclight-math') && node.hasAttribute('data-math-source'),
-    replacement: (_content, node) => {
-      const source = node.getAttribute('data-math-source') || '';
-      return hasClass(node, 'doclight-math-block') ? `\n\n${source.trim()}\n\n` : source;
-    },
+    replacement: (_content, node) => mathSourceMarkdown(node) || '',
   });
   return td;
 }

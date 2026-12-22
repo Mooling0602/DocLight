@@ -141,6 +141,9 @@
         </button>
         <span class="tsep"></span>
         <button class="tbtn mono" data-cmd="formatBlock" data-val="pre" data-block="PRE" title="代码块">{ }</button>
+        <button class="tbtn" data-cmd="insertformula" title="插入公式" aria-label="插入公式">
+          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M19 5H5l7 7-7 7h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
         <button class="tbtn" data-cmd="createlink" title="插入链接">
           <svg viewBox="0 0 24 24" width="16" height="16"><path d="M10.5 13.5a4 4 0 0 0 6 .4l2.5-2.5a4 4 0 1 0-5.7-5.7l-1.2 1.2M13.5 10.5a4 4 0 0 0-6-.4L5 12.6a4 4 0 1 0 5.7 5.7l1.2-1.2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
         </button>
@@ -161,7 +164,7 @@
       <article id="article" class="container article" tabindex="-1" hidden></article>
 
       <section id="edit-wrap" class="container edit-wrap" hidden>
-        <input id="title-input" type="text" placeholder="设置页面标题" maxlength="120" autocomplete="off">
+        <input id="title-input" type="text" placeholder="设置页面标题" title="注意：编辑模式下，分割线上方的标题仅用于标记，不会渲染成实际的文章标题，请在其下方首行或者其他位置手动添加文章标题。" maxlength="120" autocomplete="off">
         <div id="editor" contenteditable="true" spellcheck="false" aria-label="文档编辑区"></div>
         <div id="source-panel" class="source-panel" hidden>
           <div class="source-controls"><span>Markdown 正文 · 页面元数据由系统管理</span><button type="button" id="source-wrap-toggle" class="btn btn-ghost" aria-pressed="true">自动换行：开</button></div>
@@ -195,6 +198,30 @@
 <div id="modal-root" class="modal-root" hidden>
   <div class="modal-backdrop" data-close-modal></div>
   <div class="modal" role="dialog" aria-modal="true"></div>
+</div>
+
+<div id="formula-popover" class="formula-popover" role="dialog" aria-labelledby="formula-title" hidden>
+  <div class="formula-head">
+    <h3 id="formula-title">插入公式</h3>
+    <button type="button" class="formula-close" data-formula-action="cancel" aria-label="关闭公式编辑器">×</button>
+  </div>
+  <div class="formula-kind-row">
+    <div id="formula-kind-picker" class="seg formula-kind" role="group" aria-label="公式类型">
+      <button type="button" class="seg-btn is-on" data-math-kind="inline" aria-pressed="true">行内</button>
+      <button type="button" class="seg-btn" data-math-kind="block" aria-pressed="false">块级</button>
+    </div>
+    <span id="formula-kind-label" class="formula-kind-label" hidden>行内公式</span>
+    <span class="formula-hint">直接输入 TeX</span>
+  </div>
+  <textarea id="formula-input" rows="3" spellcheck="false" placeholder="E = mc^2"></textarea>
+  <div id="formula-preview" class="formula-preview" aria-live="polite"></div>
+  <p id="formula-error" class="formula-error" aria-live="polite" hidden></p>
+  <p class="formula-shortcut">Ctrl / ⌘ + Enter 确认</p>
+  <div class="formula-actions">
+    <button type="button" id="formula-delete" class="btn formula-delete" data-formula-action="delete" hidden>删除公式</button>
+    <button type="button" class="btn btn-ghost" data-formula-action="cancel">取消</button>
+    <button type="button" id="formula-apply" class="btn btn-primary" data-formula-action="apply">插入</button>
+  </div>
 </div>
 
 <div id="toasts" aria-live="polite"></div>

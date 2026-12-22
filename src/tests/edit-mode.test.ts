@@ -37,6 +37,8 @@ const STORED = '#   标题\n\n正文 __粗体__ 文本。';
 // Record the body of every PUT so we can assert on the save payload.
 const puts: Array<Record<string, unknown>> = [];
 let unclosedFrontMatter = false;
+let savedTitle = '欢迎';
+let savedContent = STORED;
 window.fetch = async (url: string, opts: any = {}) => {
   if (url.includes('/api/auth/state')) return { ok: true, json: async () => ({ mode: 'ready', authed: true, user: 'tester', salt: '00', iters: 1 }) };
   if (url.includes('/api/tree')) {
@@ -48,11 +50,13 @@ window.fetch = async (url: string, opts: any = {}) => {
   if (opts.method === 'PUT') {
     const body = JSON.parse(opts.body);
     puts.push(body);
-    return { ok: true, json: async () => ({ slug: 'welcome', space: 'default', parent: null, title: body.title, content: body.content, createdAt: Date.now(), updatedAt: Date.now() }) };
+    savedTitle = body.title;
+    savedContent = body.content;
+    return { ok: true, json: async () => ({ slug: 'welcome', space: 'default', parent: null, title: savedTitle, content: savedContent, createdAt: Date.now(), updatedAt: Date.now() }) };
   }
   return { ok: true, json: async () => ({
-    slug: 'welcome', space: 'default', parent: null, title: '欢迎',
-    content: unclosedFrontMatter ? '---\ntitle: 未闭合' : STORED,
+    slug: 'welcome', space: 'default', parent: null, title: savedTitle,
+    content: unclosedFrontMatter ? '---\ntitle: 未闭合' : savedContent,
     ...(unclosedFrontMatter ? { unclosedFrontMatter: true } : {}), createdAt: Date.now(), updatedAt: Date.now(),
   }) };
 };
@@ -81,6 +85,10 @@ async function main(): Promise<void> {
   await wait(30);
   assert.equal(visible('#editor'), true, '可视化编辑区应可见');
   assert.equal(visible('#source-panel'), false, '源码编辑区初始应隐藏');
+  const titleInputHint = $<HTMLInputElement>('#title-input').getAttribute('title') || '';
+  assert.match(titleInputHint, /仅用于标记/, '标题输入框应提示这里仅作页面标记');
+  assert.match(titleInputHint, /不会渲染成实际的文章标题/, '标题输入框应说明不会自动生成正文主标题');
+  assert.match(titleInputHint, /手动添加文章标题/, '标题输入框应引导用户在正文中设置文章标题');
   assert.match($('#editor').innerHTML, /<h1[^>]*>标题<\/h1>/, '存储的 Markdown 应被渲染进可视化编辑器');
   // The active mode must be exposed to assistive tech, not only via an `is-on` class.
   assert.equal($('#mode-toggle [data-mode="visual"]').getAttribute('aria-pressed'), 'true', '可视化按钮应标记为选中');
